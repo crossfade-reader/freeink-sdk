@@ -3,6 +3,7 @@
 #include <BoardConfig.h>
 #include <sdkconfig.h>
 
+#include <cstdio>
 #include <cstring>
 #ifndef ARDUINO
 #include <fstream>
@@ -919,6 +920,43 @@ void FreeInkDisplay::displayWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t 
 #endif
 }
 
+bool FreeInkDisplay::canDisplayRegion() const {
+  // The framebuffer is logical; inverted output would need the window's baseline inverted too, and an absolute gray
+  // pass under way owns the controller until it is shown or cancelled.
+  return _driver && frameBuffer && !_inverted && !_inversionDirty && _grayscaleMode == GrayscaleMode::Overlay &&
+         _driver->canDisplayRegion();
+}
+
+bool FreeInkDisplay::displayRegion(const uint16_t x, const uint16_t y, const uint16_t w, const uint16_t h,
+                                   uint32_t* bytesSent) {
+  if (bytesSent) *bytesSent = 0;
+  if (!canDisplayRegion() || !w || !h || x >= getDisplayWidth() || y >= getDisplayHeight() ||
+      w > getDisplayWidth() - x || h > getDisplayHeight() - y)
+    return false;
+  DisplayPmLock pmLock;
+  syncPendingAsync();  // one refresh at a time: never open a window while a frame still drives the glass
+  if (!_driver->displayRegion(_bus, frameBuffer, x, y, w, h, bytesSent)) return false;
+  // The controller's record of the glass changed under the async shadow.
+  _shadowValid = false;
+  return true;
+}
+
+void FreeInkDisplay::prepareRegion() {
+  if (!canDisplayRegion()) return;
+  DisplayPmLock pmLock;
+  syncPendingAsync();
+  _driver->prepareRegion(_bus);
+}
+
+void FreeInkDisplay::redriveRegionOnNextRefresh(const uint16_t x, const uint16_t y, const uint16_t w,
+                                                const uint16_t h) {
+  if (!_driver || !frameBuffer || _inverted || _inversionDirty || !w || !h || x >= getDisplayWidth() ||
+      y >= getDisplayHeight() || w > getDisplayWidth() - x || h > getDisplayHeight() - y)
+    return;
+  syncPendingAsync();  // the driver's record of the glass must not change under a refresh in flight
+  _driver->redriveRegionOnNextRefresh(frameBuffer, x, y, w, h);
+}
+
 bool FreeInkDisplay::canUpdateGrayscaleWindow() const {
   return _driver && !_inverted && !_inversionDirty && frameBuffer && _driver->canUpdateGrayscaleWindow();
 }
@@ -988,6 +1026,24 @@ bool FreeInkDisplay::displayRetainedGrayscaleOverlay(uint16_t x, uint16_t y, uin
   _shadowValid = false;
   _redRamSynced = false;
   return true;
+}
+
+// DEVELOPMENT PROBE ONLY (see PanelWindowProbe). The driver keeps its own old
+// plane; the facade's async shadow no longer matches the glass afterwards.
+bool FreeInkDisplay::debugWindowProbe(PanelWindowProbe& probe) {
+#if FREEINK_DEVICE_PICCO
+  if (_driver && _driver == &ssd2677Driver() && BoardConfig::isPicco()) {
+    DisplayPmLock pmLock;
+    syncPendingAsync();  // never touch the controller while a refresh still runs
+    const bool ran = static_cast<Ssd2677Driver*>(_driver)->debugWindowProbe(_bus, probe);
+    _shadowValid = false;
+    _redRamSynced = false;
+    return ran;
+  }
+#endif
+  const char* controller = getControllerName();
+  snprintf(probe.note, sizeof(probe.note), "not supported on this panel (%s)", controller ? controller : "no driver");
+  return false;
 }
 
 void FreeInkDisplay::refreshDisplay(RefreshMode mode, bool turnOffScreen) { displayBuffer(mode, turnOffScreen); }

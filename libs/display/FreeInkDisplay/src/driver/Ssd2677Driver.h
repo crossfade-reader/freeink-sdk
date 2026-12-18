@@ -32,6 +32,8 @@
 
 namespace freeink {
 
+struct PanelWindowProbe;  // FreeInkDisplay.h, development probe only
+
 class Ssd2677Driver : public PanelDriver {
  public:
   const char* controllerName() const override { return "SSD2677"; }
@@ -78,8 +80,18 @@ class Ssd2677Driver : public PanelDriver {
   bool canUpdateGrayscaleWindow() const override { return _grayPending && _textAa.canUpdateWindow(); }
   bool displayGrayscaleWindow(EpdBus& bus, const uint8_t* fb, uint16_t x, uint16_t y, uint16_t w, uint16_t h) override;
 #if FREEINK_DEVICE_PICCO
+  // The Picco SE0400NQW47's window refresh (0x83 narrowed to the rectangle, mode3, rails kept on), as the
+  // CMD:EPDWIN probe proved it on the device; never on the Sticky. See the .cpp.
+  bool canDisplayRegion() const override;
+  bool displayRegion(EpdBus& bus, const uint8_t* fb, uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                     uint32_t* bytesSent) override;
+  void prepareRegion(EpdBus& bus) override;
+  void redriveRegionOnNextRefresh(const uint8_t* fb, uint16_t x, uint16_t y, uint16_t w, uint16_t h) override;
   bool displayRetainedGrayscaleOverlay(EpdBus& bus, const uint8_t* fb, uint16_t x, uint16_t y, uint16_t w,
                                        uint16_t h) override;
+  // DEVELOPMENT PROBE ONLY (CrossFade's CMD:EPDWIN): one step of the 0x83
+  // window test, see the .cpp. No display path calls it.
+  bool debugWindowProbe(EpdBus& bus, PanelWindowProbe& probe);
 #endif
 
  private:

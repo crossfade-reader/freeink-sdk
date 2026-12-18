@@ -63,6 +63,38 @@ class PanelDriver {
     display(bus, fb, prev, RefreshMode::Fast, turnOff);
   }
 
+  // Small-area refresh for UI feedback (a pressed key, a typed letter): drive only [x, x+w) x [y, y+h) of `fb`, in
+  // the time a small rectangle takes rather than a frame, against the driver's own record of the glass, which it
+  // then updates for that rectangle alone. x and w are multiples of 8 and the rectangle lies inside the panel (the
+  // facade checks). Returns false, having sent nothing, when the driver cannot do it in its current state; the
+  // caller then shows the frame its usual way. *bytesSent is what went to the controller (0: the rectangle already
+  // showed `fb`, so nothing was driven). Only drivers whose region refresh is proven quicker than a frame on their
+  // panel take part; the default never does, so every other panel keeps its normal refresh.
+  virtual bool canDisplayRegion() const { return false; }
+  virtual bool displayRegion(EpdBus& bus, const uint8_t* fb, uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                             uint32_t* bytesSent) {
+    (void)bus;
+    (void)fb;
+    (void)x;
+    (void)y;
+    (void)w;
+    (void)h;
+    if (bytesSent) *bytesSent = 0;
+    return false;
+  }
+  // Bring up now what the next displayRegion() would otherwise wait for (the Picco's rails), so the first key after
+  // a frame does not pay it. Release it with powerOffBetweenFrames().
+  virtual void prepareRegion(EpdBus& bus) { (void)bus; }
+  // The next ordinary refresh drives every pixel of this rectangle to what `fb` shows, as if it were all new: it
+  // clears the faint trace region refreshes leave there. Drivers that drive every pixel anyway ignore it.
+  virtual void redriveRegionOnNextRefresh(const uint8_t* fb, uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
+    (void)fb;
+    (void)x;
+    (void)y;
+    (void)w;
+    (void)h;
+  }
+
   // True when displayStart() defers (returns true) rather than completing
   // inline. Lets the facade skip async scaffolding (shadow setup) on blocking
   // drivers without a trial call, and lets hosts size overlap buffers up

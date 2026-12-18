@@ -23,6 +23,42 @@ namespace freeink {
 
 class PanelDriver;
 
+// DEVELOPMENT PROBE ONLY (CrossFade's CMD:EPDWIN serial command; see
+// Ssd2677Driver::debugWindowProbe). Asks whether the Picco SE0400NQW47's
+// controller refreshes a small rectangle through its 0x83 window. No display
+// path uses it.
+struct PanelWindowProbe {
+  // Asked for. Panel pixels as the controller scans them (800 x 480 on the
+  // SE0400NQW47); x and w multiples of 8.
+  uint8_t step = 0;  // 1..6
+  uint16_t x = 0, y = 0, w = 0, h = 0;
+  uint8_t flag = 0x01;  // steps 2-4 and 6: the window command's last byte
+  uint8_t cycles = 4;   // step 6: invert + restore pairs (1..12)
+  // What was sent: each 0x10 data burst, timed apart from its packing.
+  struct Burst {
+    const char* what = nullptr;
+    uint32_t bytes = 0;
+    uint32_t packUs = 0;
+    uint32_t spiUs = 0;
+  };
+  Burst bursts[2];
+  uint8_t burstCount = 0;
+  bool windowSent = false;  // window[] went out as 0x83 (the init value followed)
+  uint8_t window[9] = {};
+  uint16_t stripes[2][4] = {};  // step 4: x, y, w, h of the "to black" stripes
+  uint8_t stripeCount = 0;
+  bool refreshed = false;
+  uint32_t lutUs = 0;      // 0x20, the stock mode3 table
+  uint32_t powerOnMs = 0;  // 0x04 until BUSY released; 0 when the rails were on
+  uint32_t busyMs = 0;     // 0x12 until BUSY released
+  // Step 6: one entry per window refresh (invert, restore, invert, ...).
+  uint8_t cycleRefreshes = 0;
+  uint32_t cycleSpiUs[24] = {};  // window + rectangle data + table, over SPI
+  uint32_t cycleBusyMs[24] = {};
+  uint32_t cycleTotalMs = 0;
+  char note[112] = {};     // why the step did not run, or what it left behind
+};
+
 class FreeInkDisplay {
  public:
   // Legacy pin arguments are retained for source compatibility. begin() uses
@@ -280,8 +316,30 @@ class FreeInkDisplay {
   // True when the runtime-selected panel is the Xteink X3 (X4 returns false).
   bool isX3Mode() const { return _panelSel == PanelSel::X3; }
 
+  // DEVELOPMENT PROBE ONLY: one step of PanelWindowProbe on the Picco's
+  // SE0400NQW47 (Ssd2677Driver). Call under the host's render lock. False with
+  // probe.note saying why when the step was not run (any other panel says it is
+  // not supported).
+  bool debugWindowProbe(PanelWindowProbe& probe);
+
   // EXPERIMENTAL: Windowed update - display only a rectangular region
   void displayWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t h, bool turnOffScreen = false);
+
+  // Small-area refresh for UI feedback (a pressed key, a typed letter), on panels whose driver refreshes a small
+  // rectangle in clearly less time than a frame (PanelDriver::displayRegion: the Picco's SE0400NQW47). The rectangle
+  // is in framebuffer (panel) pixels and grows outward to whole bytes. True: the glass shows the framebuffer there
+  // (*bytesSent went to the controller; 0 when it already did). False: nothing was sent, because the panel has no
+  // such path, the output is inverted, a gray pass is under way, the rectangle is over 1/8 of the panel, or the driver
+  // is not in a state it can do it from; the caller shows the frame with displayBuffer(). One refresh at a time: a
+  // deferred refresh still running is finished first.
+  bool canDisplayRegion() const;
+  bool displayRegion(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint32_t* bytesSent = nullptr);
+  // Bring the panel's power up now so the next displayRegion() does not wait for it; powerOffBetweenFrames()
+  // releases it. No-op where the panel has no region path.
+  void prepareRegion();
+  // Call right before showing the frame the framebuffer holds: that refresh drives every pixel of this rectangle to
+  // the frame as if all of it were new, settling what earlier region refreshes left there. Ignored while inverted.
+  void redriveRegionOnNextRefresh(uint16_t x, uint16_t y, uint16_t w, uint16_t h);
   // Replace the rectangle with B/W framebuffer pixels while retaining the grayscale outside it.
   // Returns false without repainting when the driver cannot preserve the visible frame.
   bool canUpdateGrayscaleWindow() const;

@@ -4,8 +4,10 @@
 
 #if FREEINK_DEVICE_PICCO || FREEINK_DEVICE_STICKY
 
+#include <cstdio>
 #include <cstring>
 
+#include "../../include/FreeInkDisplay.h"  // PanelWindowProbe (development probe only)
 #include "../lut/Ssd2677Luts.h"
 #include "esp_heap_caps.h"
 
@@ -512,6 +514,388 @@ bool Ssd2677Driver::displayRetainedGrayscaleOverlay(EpdBus& bus, const uint8_t* 
     if (n) txn.writeBytes(chunk, n);
   }
   refreshWith(bus, lut_picco_se0400_image, true);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Small-area refresh: UI feedback such as a key pressed on the on-screen keyboard and the letter it typed.
+//
+// The init list's window (0x83: sources 0..799, gates 200..680, flag 01) narrowed to a rectangle makes the
+// controller drive only that rectangle. The CMD:EPDWIN probe proved it on the device (2026-12-14): a 48 x 44 block
+// white to black and back, crisp, eight flips in a row at 148-149 ms BUSY each with about 0.9 ms of SPI, where a
+// whole frame sends 96,000 bytes (59-70 ms idle, 200-280 ms with audio playing) before the same waveform. The
+// sequence is the probe's: the window with flag 01 (00 does not work: it repeated the previous drive), only the
+// rectangle's packed old/new bytes through 0x10, the stock mode3 table, refresh, BUSY, then the init window sent back,
+// so every other path finds the controller as it always has. The rails stay on, as for any mode3 frame. Mode3 drives
+// 10 frames where the redraw table drives 24, so a faint trace can stay where pixels flipped back and forth;
+// redriveRegionOnNextRefresh() lets the host settle it with an ordinary refresh.
+//
+// The Picco takes framebuffer rows in order (sendPacked), so a framebuffer rectangle is the controller's own: x the
+// source column, y the row, gate 200 + row. The Sticky mirrors its rows and has no 0x83 in its init list: it stays on
+// the full path.
+namespace {
+
+constexpr uint8_t CMD_REGION_WINDOW = 0x83;
+constexpr uint16_t kRegionGateFirst = 200;  // the init window's first gate: framebuffer row 0
+static_assert(kPiccoInit[1].cmd == CMD_REGION_WINDOW, "kPiccoInit[1] is the init window");
+
+void sendRegionWindow(EpdBus& bus, const uint8_t* bytes) {
+  bus.cmd(CMD_REGION_WINDOW);
+  bus.data(bytes, 9);
+}
+
+}  // namespace
+
+bool Ssd2677Driver::canDisplayRegion() const {
+  // Only from the state the probe ran in: a black-and-white frame of ours on the glass (nothing painted since begin()
+  // and a full clean still owed are both refused), no gray or image pass on the glass or staged for one, no reading
+  // waveform owed (a book page, and the frame after one, erase at reading depth), and light mode (on a dark background
+  // display() re-drives every black pixel, which a window cannot).
+  return !isSticky() && _old && !_glassUnknown && !_needsInitialFull && !_textAa.active() && !_grayPending &&
+         !_grayMaskReady && !_absoluteGray && !_imageRetained && !_readerRefresh && !_afterReader && !_darkBackground;
+}
+
+bool Ssd2677Driver::displayRegion(EpdBus& bus, const uint8_t* fb, const uint16_t x, const uint16_t y, const uint16_t w,
+                                  const uint16_t h, uint32_t* bytesSent) {
+  if (bytesSent) *bytesSent = 0;
+  const PanelGeometry g = geometry();
+  if (!fb || !canDisplayRegion() || !w || !h || x >= g.width || y >= g.height || w > g.width - x ||
+      h > g.height - y)
+    return false;
+  // Out to whole framebuffer bytes: eight sources, the probe's granularity.
+  const uint16_t xb = x / 8;
+  const uint16_t xbEnd = static_cast<uint16_t>((static_cast<uint32_t>(x) + w + 7) / 8);
+  const uint16_t wb = static_cast<uint16_t>(xbEnd - xb);
+  // Small feedback only. More than 1/8 of the panel is a frame's worth of change: display() takes it (with the
+  // redraw table, powering off after, as stock does for redraws).
+  if (static_cast<uint32_t>(wb) * 8 * h > static_cast<uint32_t>(g.width) * g.height / 8) return false;
+  const uint32_t yEnd = static_cast<uint32_t>(y) + h;
+  bool changed = false;
+  for (uint32_t r = y; r < yEnd && !changed; ++r)
+    changed = memcmp(fb + r * g.widthBytes + xb, _old + r * g.widthBytes + xb, wb) != 0;
+  if (!changed) return true;  // the glass already shows it: nothing to drive
+  _textAa.invalidate();       // as display() does for every black-and-white frame
+  const uint16_t x0 = static_cast<uint16_t>(xb * 8);
+  const uint16_t x1 = static_cast<uint16_t>(xbEnd * 8 - 1);
+  const uint16_t gate0 = static_cast<uint16_t>(kRegionGateFirst + y);
+  const uint16_t gate1 = static_cast<uint16_t>(kRegionGateFirst + yEnd);  // as the init's 680 for 480 rows
+  const uint8_t window[9] = {static_cast<uint8_t>(x0 >> 8),    static_cast<uint8_t>(x0 & 0xFF),
+                             static_cast<uint8_t>(x1 >> 8),    static_cast<uint8_t>(x1 & 0xFF),
+                             static_cast<uint8_t>(gate0 >> 8), static_cast<uint8_t>(gate0 & 0xFF),
+                             static_cast<uint8_t>(gate1 >> 8), static_cast<uint8_t>(gate1 & 0xFF),
+                             0x01};
+  sendRegionWindow(bus, window);
+  // The rectangle's old (the glass) and new bytes, packed as sendPacked packs a frame, in one 0x10 burst. A key is
+  // about 600 bytes, the text field about 7 KB: streamed through a small buffer, no allocation per key.
+  static uint8_t chunk[512];
+  bus.cmd(CMD_DATA);
+  {
+    auto txn = bus.beginTxn();
+    uint16_t n = 0;
+    for (uint32_t r = y; r < yEnd; ++r) {
+      const uint32_t row = r * g.widthBytes;
+      for (uint32_t b = xb; b < xbEnd; ++b) {
+        packPixels(_old[row + b], fb[row + b], &chunk[n]);
+        n += 2;
+        if (n == sizeof(chunk)) {
+          txn.writeBytes(chunk, n);
+          n = 0;
+        }
+      }
+    }
+    if (n) txn.writeBytes(chunk, n);
+  }
+  bus.cmd(CMD_LUT);
+  bus.data(lut_picco_se0400_mode3, LUT_LEN);
+  powerOn(bus);
+  bus.cmd(CMD_REFRESH);
+  bus.data(0x00);
+  bus.waitRefreshComplete("region refresh");
+  sendRegionWindow(bus, kPiccoInit[1].data);
+  // The glass now shows fb in the rectangle and nowhere else changed: the old plane follows for those bytes only.
+  for (uint32_t r = y; r < yEnd; ++r) memcpy(_old + r * g.widthBytes + xb, fb + r * g.widthBytes + xb, wb);
+  if (bytesSent) *bytesSent = static_cast<uint32_t>(wb) * 2 * h;
+  return true;
+}
+
+void Ssd2677Driver::prepareRegion(EpdBus& bus) {
+  if (canDisplayRegion()) powerOn(bus);
+}
+
+void Ssd2677Driver::redriveRegionOnNextRefresh(const uint8_t* fb, const uint16_t x, const uint16_t y, const uint16_t w,
+                                               const uint16_t h) {
+  const PanelGeometry g = geometry();
+  if (!fb || !_old || isSticky() || !w || !h || x >= g.width || y >= g.height || w > g.width - x ||
+      h > g.height - y)
+    return;
+  // The glass in the rectangle taken as the opposite of the frame about to be shown: display() then gives every pixel
+  // there its whole transition, to black or to white (the tables drive nothing else), which settles what mode3's
+  // shorter drive left. `fb` must be the frame the very next refresh shows, or a pixel that changes in between would
+  // be left undriven.
+  const uint16_t xb = x / 8;
+  const uint16_t xbEnd = static_cast<uint16_t>((static_cast<uint32_t>(x) + w + 7) / 8);
+  for (uint32_t r = y; r < static_cast<uint32_t>(y) + h; ++r) {
+    const uint32_t row = r * g.widthBytes;
+    for (uint32_t b = xb; b < xbEnd; ++b) _old[row + b] = static_cast<uint8_t>(~fb[row + b]);
+  }
+}
+#endif
+
+#if FREEINK_DEVICE_PICCO
+// ---------------------------------------------------------------------------
+// DEVELOPMENT PROBE ONLY (CrossFade's CMD:EPDWIN serial command). No display
+// path reaches this.
+//
+// The question: does this controller refresh only a small rectangle when its
+// 0x83 window is narrowed to it? The init entry reads like an UltraChip partial
+// window: x start, x end, y start, y end (16 bits each, high byte first), then a
+// flag byte. 00 00 03 1F 00 C8 02 A8 01 is sources 0..799 and gates 200..680 for
+// the 480 rows, so a rectangle's rows go to gates 200 + y .. 200 + y + h, the
+// same way. There is no datasheet: the probe sends only what the normal paths
+// send (0x10 data, the stock mode3 table through 0x20, 0x04, 0x12) plus 0x83
+// itself. LUT contents, voltages and timing registers are never touched, every
+// window step sends the init window back before it returns, and the rails stay
+// on as for any mode3 frame (UltraChip parts take window and data commands with
+// the rails on; the stock code never sends 0x83 after init, so that much is new).
+//   1  the normal full-frame mode3 path with the rectangle inverted (baseline)
+//   2  window = the rectangle, flag 01; only its old/new bytes; mode3: restored
+//   3  as 2 with flag 00: inverted again
+//   4  "to black" stripes outside the rectangle written into the controller's
+//      RAM (a full frame through the init window, no refresh), then a window
+//      refresh of the rectangle with flag `probe.flag`: a stripe that darkens
+//      was driven although it lies outside the window
+//   6  cycle: `cycles` times a window refresh inverting the rectangle, then one restoring it, each with
+//      `probe.flag`, each waiting for BUSY; ends restored, bookkeeping as after step 2
+//   5  the init window, and the glass taken as unknown: the next refresh cleans
+//      it to white and repaints the frame in full, so the old plane is true again
+//      (the caller refreshes at once)
+// The old plane follows what each step meant to show. Steps 2-4 may not have
+// shown it, so they leave the next refresh a full one even if 5 is never run.
+namespace {
+
+constexpr uint8_t CMD_WINDOW = 0x83;
+constexpr uint16_t kProbeGateFirst = 200;  // the init window's first gate (row 0)
+static_assert(kPiccoInit[1].cmd == CMD_WINDOW, "kPiccoInit[1] is the init window");
+
+// Rows [y, y + h), framebuffer bytes [xb, xb + wb) of old and new, packed as sendPacked does.
+uint32_t probePack(uint8_t* out, const uint8_t* oldPlane, const uint8_t* newPlane, const uint16_t widthBytes,
+                   const uint16_t xb, const uint16_t wb, const uint16_t y, const uint16_t h) {
+  uint32_t n = 0;
+  for (uint32_t r = y; r < static_cast<uint32_t>(y) + h; ++r) {
+    const uint32_t row = r * widthBytes;
+    for (uint32_t b = xb; b < static_cast<uint32_t>(xb) + wb; ++b) {
+      packPixels(oldPlane[row + b], newPlane[row + b], &out[n]);
+      n += 2;
+    }
+  }
+  return n;
+}
+
+// The area inverted, or (invert false) made black.
+void probeFill(uint8_t* plane, const uint16_t widthBytes, const uint16_t xb, const uint16_t wb, const uint16_t y,
+               const uint16_t h, const bool invert) {
+  for (uint32_t r = y; r < static_cast<uint32_t>(y) + h; ++r) {
+    uint8_t* row = plane + r * widthBytes;
+    for (uint32_t b = xb; b < static_cast<uint32_t>(xb) + wb; ++b) row[b] = invert ? static_cast<uint8_t>(~row[b]) : 0x00;
+  }
+}
+
+// One 0x10 burst, timed apart from its packing.
+void probeSend(EpdBus& bus, const char* what, const uint8_t* bytes, const uint32_t n, const uint32_t packUs,
+               PanelWindowProbe& p) {
+  const uint32_t t0 = micros();
+  bus.cmd(CMD_DATA);
+  {
+    auto txn = bus.beginTxn();
+    for (uint32_t at = 0; at < n;) {
+      const uint16_t len = static_cast<uint16_t>(n - at < 4096 ? n - at : 4096);
+      txn.writeBytes(bytes + at, len);
+      at += len;
+    }
+  }
+  if (p.burstCount < 2) {
+    PanelWindowProbe::Burst& b = p.bursts[p.burstCount++];
+    b.what = what;
+    b.bytes = n;
+    b.packUs = packUs;
+    b.spiUs = micros() - t0;
+  }
+}
+
+void probeWindow(EpdBus& bus, const uint8_t* bytes) {
+  bus.cmd(CMD_WINDOW);
+  bus.data(bytes, 9);
+}
+
+}  // namespace
+
+bool Ssd2677Driver::debugWindowProbe(EpdBus& bus, PanelWindowProbe& p) {
+  p.burstCount = 0;
+  p.windowSent = false;
+  p.stripeCount = 0;
+  p.refreshed = false;
+  p.lutUs = p.powerOnMs = p.busyMs = 0;
+  p.cycleRefreshes = 0;
+  p.cycleTotalMs = 0;
+  p.note[0] = '\0';
+  auto refuse = [&p](const char* why) {
+    snprintf(p.note, sizeof(p.note), "%s", why);
+    return false;
+  };
+  if (isSticky()) return refuse("not supported on this panel (the Sticky's SSD2677 has no 0x83 window)");
+  if (p.step < 1 || p.step > 6) return refuse("no such step (1 to 6)");
+  if (p.step == 5) {
+    probeWindow(bus, kPiccoInit[1].data);
+    _glassUnknown = true;
+    _needsInitialFull = true;
+    snprintf(p.note, sizeof(p.note), "init window sent; the next refresh cleans the glass and repaints it in full");
+    return true;
+  }
+  const PanelGeometry g = geometry();
+  if (!_old) return refuse("no old plane (its allocation failed at start-up)");
+  if (_glassUnknown) return refuse("nothing painted since the panel started: open a screen first");
+  if (_textAa.active() || _grayPending || _imageRetained)
+    return refuse("gray on the glass: open a black-and-white screen first");
+  if (!p.w || !p.h || p.x % 8 || p.w % 8 || p.x >= g.width || p.y >= g.height || p.w > g.width - p.x ||
+      p.h > g.height - p.y)
+    return refuse("the rectangle must lie inside the panel, x and w multiples of 8");
+  const uint16_t xb = p.x / 8;
+  const uint16_t wb = p.w / 8;
+  if (p.step == 4) {
+    // 8 rows over the rectangle's columns, 16 rows below it (above when there is no room): other gates. 16
+    // columns beside it over its rows, 16 to its right (left): the same gates, other sources.
+    if (p.y + p.h + 24 <= g.height) {
+      const uint16_t s[4] = {p.x, static_cast<uint16_t>(p.y + p.h + 16), p.w, 8};
+      memcpy(p.stripes[p.stripeCount++], s, sizeof(s));
+    } else if (p.y >= 24) {
+      const uint16_t s[4] = {p.x, static_cast<uint16_t>(p.y - 24), p.w, 8};
+      memcpy(p.stripes[p.stripeCount++], s, sizeof(s));
+    }
+    if (p.x + p.w + 32 <= g.width) {
+      const uint16_t s[4] = {static_cast<uint16_t>(p.x + p.w + 16), p.y, 16, p.h};
+      memcpy(p.stripes[p.stripeCount++], s, sizeof(s));
+    } else if (p.x >= 32) {
+      const uint16_t s[4] = {static_cast<uint16_t>(p.x - 32), p.y, 16, p.h};
+      memcpy(p.stripes[p.stripeCount++], s, sizeof(s));
+    }
+    if (!p.stripeCount) return refuse("no room for a stripe beside the rectangle");
+  }
+  const uint32_t size = g.bufferSize;
+  auto* packed = static_cast<uint8_t*>(heap_caps_malloc(size * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  auto* next = static_cast<uint8_t*>(heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (!packed || !next) {
+    heap_caps_free(packed);
+    heap_caps_free(next);
+    return refuse("no PSRAM for the probe's planes");
+  }
+  if (p.step == 4) {
+    // The stripes into RAM: old as the glass, new black there and nowhere else. No refresh.
+    memcpy(next, _old, size);
+    for (uint8_t i = 0; i < p.stripeCount; ++i)
+      probeFill(next, g.widthBytes, p.stripes[i][0] / 8, p.stripes[i][2] / 8, p.stripes[i][1], p.stripes[i][3], false);
+    const uint32_t t = micros();
+    const uint32_t n = probePack(packed, _old, next, g.widthBytes, 0, g.widthBytes, 0, g.height);
+    probeSend(bus, "stripes into RAM (full frame, init window, no refresh)", packed, n, micros() - t, p);
+  }
+  // Every step: the rectangle inverted against the old plane.
+  memcpy(next, _old, size);
+  probeFill(next, g.widthBytes, xb, wb, p.y, p.h, true);
+  if (p.step == 6) {
+    // `next` is the rectangle inverted against _old. Alternate old=_old/new=next and old=next/new=_old, each as a
+    // window refresh; _old itself is never changed, so the bookkeeping ends as after step 2 (glass = _old).
+    const uint16_t xEnd = static_cast<uint16_t>(p.x + p.w - 1);
+    const uint16_t gateStart = static_cast<uint16_t>(kProbeGateFirst + p.y);
+    const uint16_t gateEnd = static_cast<uint16_t>(kProbeGateFirst + p.y + p.h);
+    const uint8_t w[9] = {static_cast<uint8_t>(p.x >> 8),      static_cast<uint8_t>(p.x & 0xFF),
+                          static_cast<uint8_t>(xEnd >> 8),     static_cast<uint8_t>(xEnd & 0xFF),
+                          static_cast<uint8_t>(gateStart >> 8), static_cast<uint8_t>(gateStart & 0xFF),
+                          static_cast<uint8_t>(gateEnd >> 8),   static_cast<uint8_t>(gateEnd & 0xFF),
+                          p.flag};
+    memcpy(p.window, w, sizeof(w));
+    p.windowSent = true;
+    const uint8_t cycles = p.cycles < 1 ? 1 : p.cycles > 12 ? 12 : p.cycles;
+    const uint32_t tAll = millis();
+    for (uint8_t i = 0; i < cycles * 2; ++i) {
+      const uint8_t* oldP = (i & 1) ? next : _old;
+      const uint8_t* newP = (i & 1) ? _old : next;
+      const uint32_t t0 = micros();
+      probeWindow(bus, p.window);
+      const uint32_t n = probePack(packed, oldP, newP, g.widthBytes, xb, wb, p.y, p.h);
+      bus.cmd(CMD_DATA);
+      {
+        auto txn = bus.beginTxn();
+        for (uint32_t at = 0; at < n;) {
+          const uint16_t len = static_cast<uint16_t>(n - at < 4096 ? n - at : 4096);
+          txn.writeBytes(packed + at, len);
+          at += len;
+        }
+      }
+      bus.cmd(CMD_LUT);
+      bus.data(lut_picco_se0400_mode3, LUT_LEN);
+      const uint32_t spiUs = micros() - t0;
+      powerOn(bus);
+      const uint32_t tb = millis();
+      bus.cmd(CMD_REFRESH);
+      bus.data(0x00);
+      bus.waitRefreshComplete("probe refresh");
+      p.cycleSpiUs[i] = spiUs;
+      p.cycleBusyMs[i] = millis() - tb;
+      p.cycleRefreshes = static_cast<uint8_t>(i + 1);
+      probeWindow(bus, kPiccoInit[1].data);
+    }
+    p.cycleTotalMs = millis() - tAll;
+    p.refreshed = false;
+    heap_caps_free(packed);
+    heap_caps_free(next);
+    _needsInitialFull = true;
+    snprintf(p.note, sizeof(p.note), "ended restored (glass = old plane), init window back, rails on; next refresh is full");
+    return true;
+  }
+  if (p.step == 1) {
+    const uint32_t t = micros();
+    const uint32_t n = probePack(packed, _old, next, g.widthBytes, 0, g.widthBytes, 0, g.height);
+    probeSend(bus, "full frame", packed, n, micros() - t, p);
+  } else {
+    const uint16_t xEnd = static_cast<uint16_t>(p.x + p.w - 1);
+    const uint16_t gateStart = static_cast<uint16_t>(kProbeGateFirst + p.y);
+    const uint16_t gateEnd = static_cast<uint16_t>(kProbeGateFirst + p.y + p.h);  // as the init's 680 for 480 rows
+    const uint8_t flag = p.flag;  // the caller sets each step's default (2: 01, 3: 00)
+    const uint8_t w[9] = {static_cast<uint8_t>(p.x >> 8),      static_cast<uint8_t>(p.x & 0xFF),
+                          static_cast<uint8_t>(xEnd >> 8),     static_cast<uint8_t>(xEnd & 0xFF),
+                          static_cast<uint8_t>(gateStart >> 8), static_cast<uint8_t>(gateStart & 0xFF),
+                          static_cast<uint8_t>(gateEnd >> 8),   static_cast<uint8_t>(gateEnd & 0xFF),
+                          flag};
+    memcpy(p.window, w, sizeof(w));
+    probeWindow(bus, p.window);
+    p.windowSent = true;
+    const uint32_t t = micros();
+    const uint32_t n = probePack(packed, _old, next, g.widthBytes, xb, wb, p.y, p.h);
+    probeSend(bus, "rectangle only (window)", packed, n, micros() - t, p);
+  }
+  // refreshWith(lut_picco_se0400_mode3, false), timed by part: the rails stay on.
+  uint32_t t = micros();
+  bus.cmd(CMD_LUT);
+  bus.data(lut_picco_se0400_mode3, LUT_LEN);
+  p.lutUs = micros() - t;
+  t = millis();
+  powerOn(bus);
+  p.powerOnMs = millis() - t;
+  t = millis();
+  bus.cmd(CMD_REFRESH);
+  bus.data(0x00);
+  bus.waitRefreshComplete("probe refresh");
+  p.busyMs = millis() - t;
+  p.refreshed = true;
+  if (p.windowSent) probeWindow(bus, kPiccoInit[1].data);
+  memcpy(_old, next, size);
+  heap_caps_free(packed);
+  heap_caps_free(next);
+  if (p.step == 1) {
+    snprintf(p.note, sizeof(p.note), "rails left on; the old plane follows the frame shown");
+  } else {
+    _needsInitialFull = true;
+    snprintf(p.note, sizeof(p.note), "init window sent back, rails left on; the next refresh is a full one (step 5 cleans up)");
+  }
   return true;
 }
 #endif
