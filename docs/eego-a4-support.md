@@ -116,8 +116,18 @@ panel left powered on a static screen fuzzed and showed earlier screens.
 Whether a static image stays clean once powered off this way needs hardware
 validation.
 
-Every session uses the stock V1.0.3 power and VCOM settings
-(PWR 03 00 72 72, VCOM_DC 0x32). B/W previously used stronger rails
+Sessions use stock V1.0.3 power (PWR 03 00 72 72) and the median of three
+saved VCOM readings, falling back to 0x32 until the history is full. Manual
+calibration replaces the history only after three valid measurements.
+CrossPoint can update the rolling history one reading at a time on USB sleep.
+
+Each measurement is the controller's auto-measure (about 9.3 s). A reading
+counts only in 0x28–0x46 and from a run of 8–11 s. If BUSY never goes low,
+manual calibration waits 11 s per sample before reading register 0x81; USB
+sleep discards such a measurement. A stuck-low input or an observed run outside
+8–11 s fails calibration and leaves the saved history intact.
+
+B/W previously used stronger rails
 (PWR 43 00 78 78 17); with those, static screens fuzzed while idle at every B/W
 VCOM_DC tried (0x24, 0x26, 0x32) on different units. The stock rails need
 physical idle validation, plus a check that fast refreshes still clear and for

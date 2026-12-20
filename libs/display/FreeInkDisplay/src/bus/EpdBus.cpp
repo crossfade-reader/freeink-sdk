@@ -152,6 +152,7 @@ void EpdBus::begin(const EpdPins& pins, uint32_t spiHz, BusyPolarity busy, int8_
   _spiHz = spiHz;
   _busy = busy;
   _coCs = coCs;
+  _spiMiso = spiMiso;
   _spi = SPISettings(spiHz, MSBFIRST, SPI_MODE0);
 
   // One-shot semaphore backing waitRefreshComplete()'s ISR wait (created once).
@@ -197,6 +198,42 @@ void EpdBus::begin(const EpdPins& pins, uint32_t spiHz, BusyPolarity busy, int8_
   }
   digitalWrite(pins.cs, HIGH);
   digitalWrite(pins.dc, HIGH);
+}
+
+void EpdBus::readHalfDuplex(uint8_t c, uint8_t* out, uint8_t len) {
+  NoLightSleepLockGuard noLightSleepLock(*this);
+  SPI.end();
+  pinMode(_pins.sclk, OUTPUT);
+  digitalWrite(_pins.sclk, LOW);
+  pinMode(_pins.mosi, OUTPUT);
+  const auto clock = [this](bool sample) {
+    delayMicroseconds(2);
+    digitalWrite(_pins.sclk, HIGH);
+    delayMicroseconds(2);
+    const bool bit = sample && digitalRead(_pins.mosi) == HIGH;
+    digitalWrite(_pins.sclk, LOW);
+    return bit;
+  };
+  digitalWrite(_pins.dc, LOW);
+  digitalWrite(_pins.cs, LOW);
+  for (uint8_t i = 0; i < 8; ++i, c <<= 1) {
+    digitalWrite(_pins.mosi, (c & 0x80) ? HIGH : LOW);
+    clock(false);
+  }
+  digitalWrite(_pins.dc, HIGH);
+  pinMode(_pins.mosi, INPUT_PULLUP);
+  for (uint8_t k = 0; k < len; ++k) {
+    uint8_t b = 0;
+    for (uint8_t i = 0; i < 8; ++i) b = static_cast<uint8_t>((b << 1) | (clock(true) ? 1 : 0));
+    out[k] = b;
+  }
+  digitalWrite(_pins.cs, HIGH);
+  {
+    SpiApbLockGuard spiPmLock(*this);
+    SPI.begin(_pins.sclk, _spiMiso, _pins.mosi, _pins.cs);
+  }
+  pinMode(_pins.cs, OUTPUT);
+  digitalWrite(_pins.cs, HIGH);
 }
 
 void EpdBus::reset(uint16_t extraSettleMs) {
@@ -290,6 +327,39 @@ void EpdBus::createPmLocks() {
     }
   }
 #endif
+}
+
+EpdBus::WaitResult EpdBus::waitActiveLow(const char* tag, uint16_t missingMs, uint16_t timeoutMs) {
+  const unsigned long start = millis();
+  // An idle HIGH by itself cannot confirm completion. Keep sampling throughout
+  // the fallback interval so even a late assertion must finish before returning.
+  bool asserted = isBusy();
+  while (!asserted && millis() - start < missingMs) {
+    delay(millis() - start < 100 ? 1 : 10);
+    asserted = isBusy();
+  }
+  auto result = asserted ? WaitResult::Complete : WaitResult::Missing;
+  if (asserted) {
+    bool longWait = false;
+    do {
+      busyIdle(longWait, LOW, 10);
+      if (!longWait && millis() - start > BUSY_WAIT_HOOK_THRESHOLD_MS) {
+        longWait = true;
+        if (_busyWaitBeginHook) _busyWaitBeginHook();
+      }
+      if (millis() - start >= timeoutMs && isBusy()) {
+        result = WaitResult::Stuck;
+        break;
+      }
+    } while (isBusy());
+    if (longWait && _busyWaitBeginHook && _busyWaitEndHook) _busyWaitEndHook();
+  }
+  if (tag && Serial) {
+    const char* status = result == WaitResult::Complete ? "complete" :
+                         result == WaitResult::Missing ? "timed (no BUSY)" : "timeout (BUSY low)";
+    Serial.printf("[%lu]   Wait %s: %s (%lu ms)\n", millis(), status, tag, millis() - start);
+  }
+  return result;
 }
 
 void EpdBus::waitBusy(const char* tag) { waitBusy(_busy, tag); }

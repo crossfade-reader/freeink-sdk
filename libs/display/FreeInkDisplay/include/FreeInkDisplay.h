@@ -382,6 +382,14 @@ class FreeInkDisplay {
 
   // Power management
   void deepSleep();
+  // Measures and records VCOM_DC on panels that support it (EEGO A4): about
+  // 9 s, and the image on screen is disturbed, so redraw afterwards.
+  void refreshVcom();
+#if FREEINK_DRIVER_UC8279C
+  // Three fresh readings (~30 s). Returns the saved median, or zero on failure.
+  // Redraw after either outcome because measurement disturbs the image.
+  uint8_t calibrateVcom();
+#endif
 
   // Optional hooks fired around long BUSY waits (~0.3-2 s per refresh), so host
   // firmware can apply its own power policy (e.g. reduce the CPU clock) for the

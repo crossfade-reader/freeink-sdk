@@ -18,6 +18,8 @@ class Uc8279cA4Driver : public PanelDriver {
   PanelGeometry geometry() const override;
 
   void begin(EpdBus& bus) override;
+  void refreshVcom(EpdBus& bus) override;
+  uint8_t calibrateVcom(EpdBus& bus);
   void deepSleep(EpdBus& bus) override;
   void controllerIdle(EpdBus& bus) override;
   void display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff) override;
@@ -53,6 +55,7 @@ class Uc8279cA4Driver : public PanelDriver {
   }
 
  private:
+  void prepareVcom(EpdBus& bus);
   void hardwareReset(EpdBus& bus);
   enum class Session : uint8_t { Bw, Gray3, FourGray };
   void initController(EpdBus& bus, Session session);
@@ -100,6 +103,10 @@ class Uc8279cA4Driver : public PanelDriver {
   // paint. The first frame is driven to its inverse, then to the target with
   // DTM1 = inverse, so every pixel swings both ways under the full LUT.
   bool _firstRefreshPending = false;
+  // VCOM_DC for every session: the median of the recorded readings
+  // (refreshVcom), stock 0x32 until three exist.
+  static constexpr uint8_t STOCK_VCOM_DC = 0x32;
+  uint8_t _vcom = STOCK_VCOM_DC;
   uint8_t* _grayLsb = nullptr;
   uint8_t* _grayMsb = nullptr;
   // The overlay base (bit 1 = white): stashed undisplayed by beginGrayscale(),
@@ -127,6 +134,6 @@ class Uc8279cA4Driver : public PanelDriver {
   void* _idleHookCtx = nullptr;
 };
 
-PanelDriver& uc8279cA4Driver();
+Uc8279cA4Driver& uc8279cA4Driver();
 
 }  // namespace freeink

@@ -6,6 +6,12 @@
 #include <vector>
 
 #include "driver/Uc8279cA4Driver.h"
+#include "driver/UcVcom.h"
+
+namespace freeink {
+extern unsigned vcomRecords, sampleIndex, failAt, saves;
+extern bool saveOk;
+}
 #include "esp_heap_caps.h"
 
 int main(int argc, char** argv) {
@@ -15,8 +21,21 @@ int main(int argc, char** argv) {
   std::vector<uint8_t> bw(bytes, 0xff), gray(bytes, 0xaa);
   EpdBus bus;
   auto& driver = uc8279cA4Driver();
+  // Reading checks: a window around stock 0x32, a normal-length run, median of three.
+  constexpr auto a4 = ucvcom::A4_WINDOW, x4 = ucvcom::X4_WINDOW;
+  static_assert(ucvcom::validReading(0x3c, 9281, a4) && ucvcom::validReading(0x32, 9310, a4));
+  static_assert(!ucvcom::validReading(0x00, 9281, a4) && !ucvcom::validReading(0x01, 9201, a4));
+  static_assert(!ucvcom::validReading(0x10, 9281, a4) && !ucvcom::validReading(0x50, 9281, a4));
+  static_assert(!ucvcom::validReading(0x3c, 40, a4) && !ucvcom::validReading(0x3c, 30000, a4));
+  // X4 Pro / X4 Classic: around stock 0x14 (an X4 Classic read 0x16).
+  static_assert(ucvcom::validReading(0x14, 9281, x4) && ucvcom::validReading(0x16, 9281, x4));
+  static_assert(!ucvcom::validReading(0x04, 9281, x4) && !ucvcom::validReading(0x32, 9281, x4));
+  static_assert(ucvcom::median3(0x3c, 0x3d, 0x3c) == 0x3c && ucvcom::median3(0x30, 0x46, 0x3a) == 0x3a);
+  static_assert(ucvcom::median3(0x28, 0x3c, 0x3d) == 0x3c && ucvcom::median3(0x3d, 0x28, 0x3c) == 0x3c);
+
   driver.begin(bus);
-  assert(bus.vcom == 0x32 && "B/W initialization must retain stock VCOM for idle stability");
+  assert(bus.vcom == 0x3c && "B/W initialization must use the recorded VCOM");
+  assert(vcomRecords == 0 && "wake must not measure");
 
   // A real reader AA turn: base -> gray masks -> restore base -> different page.
   // The target differs from both the old base and the gray selector planes.
@@ -84,7 +103,7 @@ int main(int argc, char** argv) {
       if (cleanup) driver.cleanupGrayscaleBuffers(bus, bw.data());
       for (auto& b : bw) b = static_cast<uint8_t>(b ^ 0x33);
       driver.display(bus, bw.data(), nullptr, RefreshMode::Fast, page == 2);
-      assert(bus.vcom == 0x32 && "returning from grayscale must retain stock B/W VCOM");
+      assert(bus.vcom == 0x3c && "returning from grayscale must keep the measured VCOM");
       assert(bus.interval == 0xd7 && bus.lutBytes == 49 && "post-AA FAST request was promoted to FULL");
       for (size_t i = 0; i < bytes; ++i) {
         const auto physical = (551 - i / 96) * 96 + i % 96;
@@ -506,7 +525,33 @@ int main(int argc, char** argv) {
       history = true;
     }
   }
+  // Sleep-time VCOM refresh: one recorded reading, the recorded VCOM written,
+  // and the next paint behaves as after wake (Gray3 history dropped).
+  {
+    const unsigned recordsBefore = vcomRecords;
+    bus.vcom = 0;
+    driver.refreshVcom(bus);
+    assert(vcomRecords == recordsBefore + 1 && bus.vcom == 0x3c);
+    const unsigned refreshesBefore = bus.refreshes;
+    std::vector<uint8_t> page(bytes, 0xff);
+    driver.display(bus, page.data(), nullptr, RefreshMode::Fast, false);
+    assert(bus.refreshes > refreshesBefore);
+  }
+  // A manual batch never mixes earlier history into its result.
+  for (failAt = 1; failAt <= 3; ++failAt) {
+    sampleIndex = 0;
+    assert(driver.calibrateVcom(bus) == 0);
+    assert(sampleIndex == failAt && saves == 0 && bus.vcom == 0x3c);
+  }
+  failAt = sampleIndex = 0;
+  saveOk = false;
+  assert(driver.calibrateVcom(bus) == 0);
+  assert(sampleIndex == 3 && saves == 1 && bus.vcom == 0x3c);
+  sampleIndex = 0;
+  saveOk = true;
+  assert(driver.calibrateVcom(bus) == 0x44);
+  assert(sampleIndex == 3 && saves == 2 && bus.vcom == 0x44);
   std::cout << "PASS: A4 FAST cadence, post-AA pixel transitions, retained baseline, explicit cleanup, four-gray and "
-               "Gray3 wire encoding, refresh idle hook, stock power hold and wake, idle power-off, Gray3 codes against "
+               "Gray3 wire encoding, refresh idle hook, stock power hold and wake, idle power-off, sleep-time VCOM refresh, Gray3 codes against "
                "a reference\n";
 }

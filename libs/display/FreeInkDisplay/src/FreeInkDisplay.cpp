@@ -1342,6 +1342,23 @@ void FreeInkDisplay::setCustomLUT(bool enabled, const unsigned char* lutData) {
   _driver->setCustomLut(_bus, enabled, lutData);
 }
 
+void FreeInkDisplay::refreshVcom() {
+  if (!_driver) return;
+  DisplayPmLock pmLock;
+  syncPendingAsync();
+  _driver->refreshVcom(_bus);
+}
+
+#if FREEINK_DRIVER_UC8279C
+uint8_t FreeInkDisplay::calibrateVcom() {
+  auto& a4 = uc8279cA4Driver();
+  if (_driver != &a4) return 0;
+  DisplayPmLock pmLock;
+  syncPendingAsync();
+  return a4.calibrateVcom(_bus);
+}
+#endif
+
 void FreeInkDisplay::deepSleep() {
   cancelGrayscalePass();
   DisplayPmLock pmLock;

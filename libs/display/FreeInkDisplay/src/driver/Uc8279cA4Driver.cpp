@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "../lut/Uc8279cA4Luts.h"
+#include "UcVcom.h"
 
 namespace freeink {
 namespace {
@@ -63,16 +64,16 @@ void Uc8279cA4Driver::hardwareReset(EpdBus& bus) {
 }
 
 void Uc8279cA4Driver::initController(EpdBus& bus, const Session session) {
-  // Every session uses stock V1.0.3's power and VCOM_DC settings. With the
-  // earlier B/W rails (PWR 43 00 78 78 17), static screens fuzzed while idle on
-  // hardware at every B/W VCOM_DC tried (0x24, 0x26, 0x32), on different units.
+  // Every session uses stock V1.0.3's power settings and the panel's VCOM_DC
+  // (see begin()). With the earlier B/W rails (PWR 43 00 78 78 17), static
+  // screens fuzzed while idle on hardware at every B/W VCOM_DC tried (0x24,
+  // 0x26, 0x32), on different units.
   const uint8_t panel[] = {0x3f, 0x4a};
   const uint8_t power[] = {0x03, 0x00, 0x72, 0x72};
   const uint8_t booster[] = {0x25, 0x25, 0x3c};
   const uint8_t resolution[] = {0x03, 0x00, 0x02, 0x58};  // 768x600
   const uint8_t interval[] = {0x00, 0x00, 0x00, 0x00};
   const uint8_t powerOffSequence = 0x20;
-  const uint8_t vcom = 0x32;
   const uint8_t pll = 0x0f;
   const uint8_t tcon = 0x02;
 
@@ -80,7 +81,7 @@ void Uc8279cA4Driver::initController(EpdBus& bus, const Session session) {
   bus.cmdData(CMD_POWER_OFF_SEQUENCE, &powerOffSequence, 1);
   bus.cmdData(CMD_POWER_SETTING, power, sizeof(power));
   bus.cmdData(CMD_BOOSTER_SOFT_START, booster, sizeof(booster));
-  bus.cmdData(CMD_VCOM_DC, &vcom, 1);
+  bus.cmdData(CMD_VCOM_DC, &_vcom, 1);
   bus.cmdData(CMD_PLL_CONTROL, &pll, 1);
   bus.cmdData(CMD_RESOLUTION, resolution, sizeof(resolution));
   bus.cmdData(CMD_GATE_SOURCE_SETTING, interval, sizeof(interval));
@@ -223,7 +224,47 @@ void Uc8279cA4Driver::begin(EpdBus& bus) {
   _basePending = false;
   hardwareReset(bus);
   initController(bus, Session::Bw);
+  // Stock writes a fixed 0x32, which left static pages fuzzing on later panel
+  // batches (the controller's auto-measure read 0x39-0x3C on one such unit).
+  // Wake never measures: it would delay the first paint by about 9 s.
+  _vcom = ucVcomFromHistory(STOCK_VCOM_DC);
+  bus.cmdData(CMD_VCOM_DC, &_vcom, 1);
   _firstRefreshPending = true;
+}
+
+void Uc8279cA4Driver::prepareVcom(EpdBus& bus) {
+  // The measurement needs a freshly initialized controller (after a gray paint
+  // it reads 0x00), and leaves it in the state begin() does.
+  _redriveAfterGray = false;
+  _gray3HistoryValid = false;
+  _gray3Session = false;
+  _basePending = false;
+  hardwareReset(bus);
+  initController(bus, Session::Bw);
+  _firstRefreshPending = true;
+}
+
+void Uc8279cA4Driver::refreshVcom(EpdBus& bus) {
+  prepareVcom(bus);
+  uint8_t value = 0;
+  if (!bus.isBusy() && ucvcom::measureA4(bus, value, false)) ucvcom::record(value);
+  _vcom = ucVcomFromHistory(STOCK_VCOM_DC);
+  bus.cmdData(CMD_VCOM_DC, &_vcom, 1);
+}
+
+uint8_t Uc8279cA4Driver::calibrateVcom(EpdBus& bus) {
+  uint8_t readings[3] = {};
+  for (int i = 2; i >= 0; --i) {
+    prepareVcom(bus);
+    if (bus.isBusy() || !ucvcom::measureA4(bus, readings[i], true)) {
+      bus.cmdData(CMD_VCOM_DC, &_vcom, 1);
+      return 0;
+    }
+  }
+  const bool saved = ucvcom::saveCalibration(readings);
+  if (saved) _vcom = ucvcom::median3(readings[0], readings[1], readings[2]);
+  bus.cmdData(CMD_VCOM_DC, &_vcom, 1);
+  return saved ? _vcom : 0;
 }
 
 void Uc8279cA4Driver::display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, const RefreshMode mode,
@@ -671,7 +712,7 @@ void Uc8279cA4Driver::deepSleep(EpdBus& bus) {
   bus.cmdData(CMD_DEEP_SLEEP, &check, 1);
 }
 
-PanelDriver& uc8279cA4Driver() {
+Uc8279cA4Driver& uc8279cA4Driver() {
   static Uc8279cA4Driver instance;
   return instance;
 }
